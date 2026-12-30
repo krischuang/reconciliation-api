@@ -1,0 +1,312 @@
+"""
+Spreadsheet Model Risk Linter
+
+Scans .xlsx workbooks for patterns that commonly precede real financial-model
+errors: hardcoded values sitting inside formula-driven rows/columns,
+formulas that break the pattern of their neighbors, circular references, and
+references to external workbooks (which silently break when that file moves
+or is unavailable).
+
+This is a screening aid, not an audit. It flags things for human review — it
+does not "prove" a spreadsheet is correct, and it will have false positives
+(e.g. an intentional one-off override cell) and false negatives (it cannot
+catch every kind of error). 100% local processing: no data leaves your
+machine, no network calls, no telemetry.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import openpyxl
+from openpyxl.worksheet.worksheet import Worksheet
+
+CELL_REF_RE = re.compile(r"(?:'?([A-Za-z0-9_ ]+)'?!)?\$?([A-Z]{1,3})\$?(\d+)")
+EXTERNAL_REF_RE = re.compile(r"\[(\d+)\]")
+
+
+@dataclass
+class Finding:
+    sheet: str
+    cell: str
+    kind: str
+    message: str
+    severity: str = "review"  # "review" | "high"
+
+    def __str__(self) -> str:
+        return f"[{self.severity.upper()}] {self.sheet}!{self.cell} — {self.kind}: {self.message}"
+
+
+@dataclass
+class LintResult:
+    findings: list[Finding] = field(default_factory=list)
+
+    def add(self, *args, **kwargs) -> None:
+        self.findings.append(Finding(*args, **kwargs))
+
+    @property
+    def count(self) -> int:
+        return len(self.findings)
+
+
+def _is_formula(cell) -> bool:
+    return isinstance(cell.value, str) and cell.value.startswith("=")
+
+
+def _is_number(cell) -> bool:
+    return isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool)
+
+
+def find_hardcoded_in_formula_regions(ws: Worksheet, min_run: int = 4) -> list[Finding]:
+    """
+    For each row and column, find runs of >= min_run formula cells. If a
+    numeric literal (not zero, not a small integer like 1/-1 which are
+    often legitimate signs/multipliers) sits inside such a run, flag it.
+    """
+    findings: list[Finding] = []
+
+    def scan_line(cells, label_prefix: str):
+        formula_flags = [_is_formula(c) for c in cells]
+        for i, cell in enumerate(cells):
+            if not _is_number(cell):
+                continue
+            if cell.value in (0, 1, -1):
+                continue  # common legitimate constants, kept out to reduce noise
+            left_formula = i > 0 and formula_flags[i - 1]
+            right_formula = i < len(cells) - 1 and formula_flags[i + 1]
+            # require formulas on both sides within the run, not just one neighbor,
+            # to avoid flagging legitimate input cells at the edge of a calc block
+            if left_formula and right_formula:
+                run_formula_count = sum(formula_flags)
+                if run_formula_count >= min_run - 1:
+                    findings.append(
+                        Finding(
+                            sheet=ws.title,
+                            cell=cell.coordinate,
+                            kind="hardcoded_value_in_formula_region",
+                            message=(
+                                f"Numeric literal {cell.value!r} sits between formula cells "
+                                f"in {label_prefix}; verify this isn't an accidentally "
+                                f"overwritten formula."
+                            ),
+                        )
+                    )
+
+    for row in ws.iter_rows():
+        scan_line(list(row), f"row {row[0].row}")
+    for col in ws.iter_cols():
+        scan_line(list(col), f"column {col[0].column_letter}")
+
+    return findings
+
+
+def _formula_shape(formula: str, anchor_row: int, anchor_col: int) -> str:
+    """
+    Normalize a formula by replacing each cell reference with its offset
+    relative to the anchor cell, so that a correctly filled-down/across
+    formula produces an identical "shape" string across a run.
+    """
+    def repl(m: re.Match) -> str:
+        sheet, col_letters, row_num = m.groups()
+        col_num = openpyxl.utils.cell.column_index_from_string(col_letters)
+        row_offset = int(row_num) - anchor_row
+        col_offset = col_num - anchor_col
+        return f"[{sheet or ''}:{row_offset:+d}:{col_offset:+d}]"
+
+    return CELL_REF_RE.sub(repl, formula)
+
+
+def find_inconsistent_formulas(ws: Worksheet, min_run: int = 4) -> list[Finding]:
+    """
+    Within a run of formula cells in a row or column, compare each formula's
+    "shape" (cell references normalized to relative offsets from that cell).
+    A formula whose shape doesn't match the majority shape in its run is
+    flagged — this is the pattern behind "fill-down didn't cover the last
+    row" and "one cell in the middle was edited differently" errors.
+    """
+    findings: list[Finding] = []
+
+    def scan_line(cells):
+        formula_cells = [c for c in cells if _is_formula(c)]
+        if len(formula_cells) < min_run:
+            return
+        shapes = {}
+        for c in formula_cells:
+            shape = _formula_shape(c.value, c.row, c.column)
+            shapes.setdefault(shape, []).append(c)
+        if len(shapes) <= 1:
+            return
+        majority_shape = max(shapes, key=lambda s: len(shapes[s]))
+        for shape, cells_with_shape in shapes.items():
+            if shape == majority_shape:
+                continue
+            for c in cells_with_shape:
+                findings.append(
+                    Finding(
+                        sheet=ws.title,
+                        cell=c.coordinate,
+                        kind="inconsistent_formula",
+                        message=(
+                            f"Formula {c.value!r} doesn't match the pattern of the other "
+                            f"{len(shapes[majority_shape])} formulas in this run — possible "
+                            f"copy/fill error."
+                        ),
+                    )
+                )
+
+    for row in ws.iter_rows():
+        scan_line(list(row))
+    for col in ws.iter_cols():
+        scan_line(list(col))
+
+    return findings
+
+
+def find_circular_references(wb) -> list[Finding]:
+    """
+    Builds a reference graph from formula cells (within-workbook references
+    only) and reports any cycle. Cross-sheet references are included;
+    external-workbook references are excluded here (see
+    find_external_references for those).
+    """
+    edges: dict[str, set[str]] = {}
+
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                if not _is_formula(cell):
+                    continue
+                if EXTERNAL_REF_RE.search(cell.value):
+                    continue  # external refs handled separately
+                node = f"{ws.title}!{cell.coordinate}"
+                refs = set()
+                for m in CELL_REF_RE.finditer(cell.value):
+                    sheet, col, row_num = m.groups()
+                    target_sheet = sheet.strip("'") if sheet else ws.title
+                    refs.add(f"{target_sheet}!{col}{row_num}")
+                if refs:
+                    edges.setdefault(node, set()).update(refs)
+
+    findings: list[Finding] = []
+    visited: set[str] = set()
+    stack: set[str] = set()
+    path: list[str] = []
+
+    def dfs(node: str) -> bool:
+        visited.add(node)
+        stack.add(node)
+        path.append(node)
+        for neighbor in edges.get(node, ()):
+            if neighbor in stack:
+                cycle = path[path.index(neighbor):] + [neighbor]
+                sheet_name, cell_ref = node.split("!", 1)
+                findings.append(
+                    Finding(
+                        sheet=sheet_name,
+                        cell=cell_ref,
+                        kind="circular_reference",
+                        message=f"Circular reference chain: {' -> '.join(cycle)}",
+                        severity="high",
+                    )
+                )
+                return True
+            if neighbor not in visited:
+                if dfs(neighbor):
+                    return True
+        stack.discard(node)
+        path.pop()
+        return False
+
+    for node in list(edges.keys()):
+        if node not in visited:
+            dfs(node)
+
+    return findings
+
+
+def find_external_references(wb) -> list[Finding]:
+    """
+    Flags formulas that reference another workbook (e.g. [1]Sheet1!A1 or
+    '[Budget.xlsx]Sheet1'!A1). These are not necessarily broken, but they
+    break silently when the source file is renamed, moved, or unavailable —
+    worth a manual check before relying on the model.
+    """
+    findings: list[Finding] = []
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                if not _is_formula(cell):
+                    continue
+                if EXTERNAL_REF_RE.search(cell.value):
+                    findings.append(
+                        Finding(
+                            sheet=ws.title,
+                            cell=cell.coordinate,
+                            kind="external_reference",
+                            message=(
+                                f"Formula references another workbook: {cell.value!r}. "
+                                f"Verify the source file is still available at the expected "
+                                f"path before relying on this value."
+                            ),
+                        )
+                    )
+    return findings
+
+
+def lint_workbook(path: str | Path) -> LintResult:
+    wb = openpyxl.load_workbook(path, data_only=False)
+    result = LintResult()
+    for ws in wb.worksheets:
+        for f in find_hardcoded_in_formula_regions(ws):
+            result.findings.append(f)
+        for f in find_inconsistent_formulas(ws):
+            result.findings.append(f)
+    for f in find_circular_references(wb):
+        result.findings.append(f)
+    for f in find_external_references(wb):
+        result.findings.append(f)
+    return result
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("Usage: python risk_linter.py <workbook.xlsx>", file=sys.stderr)
+        return 2
+
+    path = Path(sys.argv[1])
+    if not path.exists():
+        print(f"File not found: {path}", file=sys.stderr)
+        return 2
+
+    result = lint_workbook(path)
+
+    if not result.findings:
+        print(f"No issues flagged in {path.name}. (Screening only — not a guarantee of correctness.)")
+        return 0
+
+    high = [f for f in result.findings if f.severity == "high"]
+    review = [f for f in result.findings if f.severity != "high"]
+
+    print(f"{result.count} item(s) flagged in {path.name}:\n")
+    if high:
+        print(f"-- {len(high)} high-priority --")
+        for f in high:
+            print(f"  {f}")
+        print()
+    if review:
+        print(f"-- {len(review)} for review --")
+        for f in review:
+            print(f"  {f}")
+
+    print(
+        "\nThis is a screening aid, not an audit. Review each item in context — "
+        "some flags will be intentional design choices, not errors."
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
