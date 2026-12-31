@@ -25,7 +25,20 @@ import openpyxl
 from openpyxl.worksheet.worksheet import Worksheet
 
 CELL_REF_RE = re.compile(r"(?:'?([A-Za-z0-9_ ]+)'?!)?\$?([A-Z]{1,3})\$?(\d+)")
-EXTERNAL_REF_RE = re.compile(r"\[(\d+)\]")
+
+# An external-workbook reference is bracketed and is either a link index ([1]Sheet1!A1)
+# or a workbook filename ('[Budget.xlsx]Sheet1'!A1). Deliberately NOT a bare \[[^\]]+\]:
+# that would also match Excel structured table references such as Table1[Amount], which
+# are local and perfectly safe.
+EXTERNAL_REF_RE = re.compile(r"\[(?:\d+|[^\[\]]*\.xl[a-z]{0,2})\]", re.IGNORECASE)
+
+# A formula that is a single aggregate over a range — the shape a totals/subtotal cell has.
+AGGREGATE_RE = re.compile(
+    r"^=\s*(?:SUM|SUBTOTAL|AGGREGATE|AVERAGE[A]?|MEDIAN|COUNT[A]?|MIN|MAX|PRODUCT"
+    r"|STDEV[.A-Z]*|VAR[.A-Z]*)\s*\(",
+    re.IGNORECASE,
+)
+RANGE_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d+)\s*:\s*\$?([A-Z]{1,3})\$?(\d+)")
 
 
 @dataclass
@@ -119,6 +132,39 @@ def _formula_shape(formula: str, anchor_row: int, anchor_col: int) -> str:
     return CELL_REF_RE.sub(repl, formula)
 
 
+def _summarises_own_run(formula: str, run_cells) -> bool:
+    """
+    True if `formula` is a single aggregate (SUM/SUBTOTAL/AVERAGE/...) over a range that
+    covers cells in its own run — i.e. it is a totals or subtotal cell.
+
+    A totals row sitting under a filled-down column is the most common *correct* pattern
+    in a financial model, and its shape necessarily differs from the cells it totals.
+    Without this exclusion every subtotal in every workbook is reported as a "possible
+    copy/fill error", which is a false positive on normal spreadsheet design.
+
+    A fill-across row of aggregates (=SUM(B2:B5), =SUM(C2:C5), ...) is NOT excluded,
+    because those ranges don't cover the aggregate cells themselves — so a genuine
+    odd-range-out in such a row is still flagged.
+    """
+    if not AGGREGATE_RE.match(formula):
+        return False
+    own = {(c.row, c.column) for c in run_cells}
+    if not RANGE_RE.search(formula):
+        # An aggregate over a table column or named range (=SUM(Table1[Amount])) has no
+        # A1-style range to compare against its neighbours at all, so it can't be a
+        # fill-down sibling of them — it's a summary cell.
+        return True
+    for m in RANGE_RE.finditer(formula):
+        c1 = openpyxl.utils.cell.column_index_from_string(m.group(1))
+        c2 = openpyxl.utils.cell.column_index_from_string(m.group(3))
+        r1, r2 = int(m.group(2)), int(m.group(4))
+        lo_r, hi_r = min(r1, r2), max(r1, r2)
+        lo_c, hi_c = min(c1, c2), max(c1, c2)
+        if any(lo_r <= r <= hi_r and lo_c <= c <= hi_c for r, c in own):
+            return True
+    return False
+
+
 def find_inconsistent_formulas(ws: Worksheet, min_run: int = 4) -> list[Finding]:
     """
     Within a run of formula cells in a row or column, compare each formula's
@@ -133,8 +179,16 @@ def find_inconsistent_formulas(ws: Worksheet, min_run: int = 4) -> list[Finding]
         formula_cells = [c for c in cells if _is_formula(c)]
         if len(formula_cells) < min_run:
             return
+        # Totals/subtotals that aggregate their own run are correct by design, not fill
+        # errors — drop them before comparing, so they are neither flagged nor counted
+        # toward the majority.
+        comparable = [
+            c for c in formula_cells if not _summarises_own_run(c.value, formula_cells)
+        ]
+        if len(comparable) < min_run:
+            return
         shapes = {}
-        for c in formula_cells:
+        for c in comparable:
             shape = _formula_shape(c.value, c.row, c.column)
             shapes.setdefault(shape, []).append(c)
         if len(shapes) <= 1:
