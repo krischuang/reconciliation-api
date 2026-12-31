@@ -23,6 +23,27 @@ MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB — generous for a spreadsheet, bou
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
 
+@app.after_request
+def add_cors_headers(response):
+    """Allow browser callers from any origin.
+
+    This endpoint is public and unauthenticated — no cookies, no credentials — so a wildcard
+    origin grants a browser nothing that `curl` cannot already do. Without these headers no
+    web page can call the API at all, which blocks both the browser demo page and any
+    third-party front-end built against the public listing.
+    """
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Max-Age"] = "86400"
+    return response
+
+
+@app.errorhandler(413)
+def too_large(_exc):
+    return jsonify({"error": f"File too large. Maximum size is {MAX_CONTENT_LENGTH // (1024 * 1024)} MB."}), 413
+
+
 @app.route("/", methods=["GET"])
 def index():
     return jsonify(

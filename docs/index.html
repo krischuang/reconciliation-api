@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spreadsheet Risk Linter — check an Excel file for broken formulas, free</title>
+<meta name="description" content="Free in-browser check for the spreadsheet errors that cause wrong numbers: hardcoded values inside formula ranges, broken fill-down formulas, circular references, and links to external workbooks. No sign-up. Your file is processed and deleted immediately.">
+<link rel="canonical" href="https://krischuang.github.io/reconciliation-api/">
+<meta property="og:title" content="Spreadsheet Risk Linter — free Excel formula risk check">
+<meta property="og:description" content="Upload an .xlsx and see the formula risks a reviewer would flag. No sign-up, nothing stored.">
+<meta property="og:type" content="website">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #15171a; --muted: #5b6069; --line: #e2e5ea;
+    --card: #f7f8fa; --accent: #1f5fd8; --accent-fg: #ffffff;
+    --high: #b4341f; --med: #8a5a00; --low: #4a5058;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --fg: #e9ecf1; --muted: #a0a7b3; --line: #2a2e36;
+      --card: #1c1f25; --accent: #6b9bff; --accent-fg: #0d1016;
+      --high: #ff8f78; --med: #e8b25c; --low: #a0a7b3;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 72px; }
+  h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 12px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.15rem; margin: 40px 0 10px; }
+  p.lede { font-size: 1.08rem; color: var(--muted); margin: 0 0 28px; }
+  a { color: var(--accent); }
+  .drop {
+    border: 2px dashed var(--line); border-radius: 12px; padding: 32px 20px;
+    text-align: center; background: var(--card); transition: border-color .15s, background .15s;
+  }
+  .drop.over { border-color: var(--accent); }
+  .drop p { margin: 8px 0 0; color: var(--muted); font-size: .93rem; }
+  button.cta {
+    font: inherit; font-weight: 600; cursor: pointer; border: 0; border-radius: 8px;
+    padding: 11px 20px; background: var(--accent); color: var(--accent-fg);
+  }
+  button.cta:disabled { opacity: .55; cursor: default; }
+  button.link {
+    font: inherit; cursor: pointer; background: none; border: 0; padding: 0;
+    color: var(--accent); text-decoration: underline;
+  }
+  .note { font-size: .88rem; color: var(--muted); }
+  #status { margin: 18px 0 0; font-size: .95rem; min-height: 1.5em; }
+  table { border-collapse: collapse; width: 100%; margin-top: 16px; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  td.sev-high { color: var(--high); font-weight: 600; }
+  td.sev-medium, td.sev-review { color: var(--med); font-weight: 600; }
+  td.sev-low { color: var(--low); }
+  code { background: var(--card); padding: 1px 5px; border-radius: 4px; font-size: .88em; }
+  pre { background: var(--card); padding: 14px; border-radius: 8px; overflow-x: auto; font-size: .85rem; }
+  ul { padding-left: 20px; }
+  .next { border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; margin-top: 16px; background: var(--card); }
+  .next h3 { margin: 0 0 6px; font-size: 1rem; }
+  .next p { margin: 0 0 18px; color: var(--muted); font-size: .93rem; }
+  .next p:last-child { margin-bottom: 0; }
+  footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--line); font-size: .86rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Check a spreadsheet for the errors that make the numbers wrong</h1>
+  <p class="lede">
+    Upload an <code>.xlsx</code> and get back the formula risks a careful reviewer would flag.
+    Free, no sign-up, nothing stored. Runs the same checks as the downloadable tool and the API.
+  </p>
+
+  <div class="drop" id="drop">
+    <button class="cta" id="pick" type="button">Choose an .xlsx file</button>
+    <input type="file" id="file" accept=".xlsx" hidden>
+    <p>…or drag one here. Max 5&nbsp;MB. <button class="link" id="sample" type="button">Try it with a sample file</button></p>
+  </div>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="results"></div>
+
+  <h2>What it checks</h2>
+  <ul>
+    <li><strong>Hardcoded values inside formula ranges</strong> — a typed-in number sitting in a column of formulas, the single most common cause of a total that silently stops adding up.</li>
+    <li><strong>Broken or inconsistent fill-down</strong> — one cell in a column whose formula doesn't match its neighbours.</li>
+    <li><strong>Circular references</strong>, including ones that span sheets.</li>
+    <li><strong>Links to external workbooks</strong> — values that depend on a file that may have moved, been renamed, or never get opened again.</li>
+  </ul>
+
+  <h2>What it does not do</h2>
+  <p class="note">
+    It reads formula structure, not business meaning. It won't tell you a rate is wrong, a mapping is
+    out of date, or a model's logic is flawed — and it can flag intentional hardcoded constants
+    (an opening balance, a tax rate on its own row) as risks. Treat the output as a review
+    checklist, not a verdict. It reads <code>.xlsx</code> only, not <code>.xls</code> or Google Sheets.
+  </p>
+
+  <h2>Your file</h2>
+  <p class="note">
+    The file is sent over HTTPS to the linter API, processed in a temporary file, and deleted
+    immediately after the response is built. It is never stored, never logged, and never kept
+    beyond that single request — the
+    <a href="https://github.com/krischuang/reconciliation-api">source is public</a> if you want to
+    check that claim rather than take it on faith. If you'd rather nothing left your machine at all,
+    the downloadable version below runs entirely offline.
+  </p>
+
+  <h2>If this found something useful</h2>
+
+  <div class="next">
+    <h3>Run it offline, on every file, as often as you like</h3>
+    <p>
+      The downloadable tool is the same four checks as a local Python script — nothing uploaded,
+      no network at all, fine for client files and anything under NDA. One-time purchase, no
+      subscription. <a href="https://kriskh.gumroad.com/l/naszz">Spreadsheet Model Risk Linter — A$15</a>
+    </p>
+
+    <h3>Call it from a script, a CI job, or an automation</h3>
+    <p>
+      The same checks as a hosted HTTP endpoint, for wiring into a pipeline or a Zapier/Make step.
+      <a href="https://rapidapi.com/krischuang/api/spreadsheet-risk-linter-api">Spreadsheet Risk Linter API on RapidAPI</a> — free tier available.
+    </p>
+
+    <h3>Reconciling GL against AP, not just checking formulas?</h3>
+    <p>
+      Different problem, different tool: a matching toolkit for general-ledger vs. accounts-payable
+      reconciliation, with a free
+      <a href="https://discreet-cupboard-22c.notion.site/44691caa63fb804296b4c13a85515dda">Notion tracker</a>
+      to try the workflow first.
+      <a href="https://kriskh.gumroad.com/l/gl-ap-reconciliation-toolkit">GL-AP Reconciliation Toolkit — A$29</a>
+    </p>
+  </div>
+
+  <h2>Or call the API directly</h2>
+<pre>curl -X POST -F "file=@model.xlsx" \
+  https://krischuang.pythonanywhere.com/lint</pre>
+
+  <footer>
+    Built by <a href="https://github.com/krischuang">krischuang</a>.
+    <a href="https://github.com/krischuang/reconciliation-api">Source</a>.
+    No cookies, no analytics scripts, no tracking on this page.
+  </footer>
+</main>
+
+<script>
+(function () {
+  var API = "https://krischuang.pythonanywhere.com/lint";
+  var fileInput = document.getElementById("file");
+  var pick = document.getElementById("pick");
+  var drop = document.getElementById("drop");
+  var status = document.getElementById("status");
+  var results = document.getElementById("results");
+  var sample = document.getElementById("sample");
+
+  function setStatus(msg) { status.textContent = msg; }
+  function clearResults() { results.innerHTML = ""; }
+
+  function render(data, name) {
+    clearResults();
+    if (!data.findings || data.findings.length === 0) {
+      setStatus("No formula risks found in " + name + ". That is a clean result for these four checks — it does not mean the numbers are right.");
+      return;
+    }
+    setStatus(data.count + (data.count === 1 ? " finding" : " findings") + " in " + name + ":");
+    var table = document.createElement("table");
+    table.innerHTML = "<thead><tr><th>Severity</th><th>Sheet</th><th>Cell</th><th>What was found</th></tr></thead>";
+    var tbody = document.createElement("tbody");
+    data.findings.forEach(function (f) {
+      var tr = document.createElement("tr");
+      var sev = document.createElement("td");
+      sev.className = "sev-" + String(f.severity || "low").toLowerCase();
+      sev.textContent = f.severity || "low";
+      var sheet = document.createElement("td"); sheet.textContent = f.sheet || "";
+      var cell = document.createElement("td"); cell.innerHTML = "<code></code>";
+      cell.firstChild.textContent = f.cell || "";
+      var msg = document.createElement("td"); msg.textContent = f.message || f.kind || "";
+      tr.append(sev, sheet, cell, msg);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    results.appendChild(table);
+  }
+
+  function send(file) {
+    if (!file) { return; }
+    if (!/\.xlsx$/i.test(file.name)) {
+      clearResults();
+      setStatus("That is not an .xlsx file. Only .xlsx workbooks are supported — not .xls, .csv or Google Sheets.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      clearResults();
+      setStatus("That file is larger than the 5 MB limit. The downloadable version has no size limit.");
+      return;
+    }
+    clearResults();
+    setStatus("Checking " + file.name + "…");
+    pick.disabled = true;
+    var body = new FormData();
+    body.append("file", file, file.name);
+    fetch(API, { method: "POST", body: body })
+      .then(function (res) {
+        return res.json().then(function (data) { return { ok: res.ok, data: data }; });
+      })
+      .then(function (r) {
+        if (!r.ok) {
+          setStatus(r.data && r.data.error ? r.data.error : "The linter could not read that file.");
+          return;
+        }
+        render(r.data, file.name);
+      })
+      .catch(function () {
+        setStatus("Could not reach the linter API. It runs on a free host that occasionally sleeps — try again in a moment, or use the offline version below.");
+      })
+      .finally(function () { pick.disabled = false; });
+  }
+
+  pick.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () { send(fileInput.files[0]); });
+
+  ["dragenter", "dragover"].forEach(function (e) {
+    drop.addEventListener(e, function (ev) { ev.preventDefault(); drop.classList.add("over"); });
+  });
+  ["dragleave", "drop"].forEach(function (e) {
+    drop.addEventListener(e, function (ev) { ev.preventDefault(); drop.classList.remove("over"); });
+  });
+  drop.addEventListener("drop", function (ev) {
+    if (ev.dataTransfer && ev.dataTransfer.files.length) { send(ev.dataTransfer.files[0]); }
+  });
+
+  sample.addEventListener("click", function () {
+    setStatus("Fetching the sample workbook…");
+    fetch("sample-risky-model.xlsx")
+      .then(function (r) {
+        if (!r.ok) { throw new Error("no sample"); }
+        return r.blob();
+      })
+      .then(function (b) { send(new File([b], "sample-risky-model.xlsx")); })
+      .catch(function () { setStatus("Could not load the sample file. Try one of your own."); });
+  });
+})();
+</script>
+</body>
+</html>
