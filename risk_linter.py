@@ -40,6 +40,32 @@ AGGREGATE_RE = re.compile(
 )
 RANGE_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d+)\s*:\s*\$?([A-Z]{1,3})\$?(\d+)")
 
+# Same as RANGE_RE but also captures an optional sheet qualifier, so a range can be
+# attributed to the sheet it actually lives on. Needed by the self-containment check in
+# find_circular_references: only a range on a cell's OWN sheet can contain that cell.
+QUALIFIED_RANGE_RE = re.compile(
+    r"(?:'([^']+)'!|([A-Za-z0-9_.]+)!)?"
+    r"\$?([A-Z]{1,3})\$?(\d+)\s*:\s*\$?([A-Z]{1,3})\$?(\d+)"
+)
+
+
+_STRING_LITERAL_RE = re.compile(r'"[^"]*"')
+
+
+def _mask_string_literals(formula: str) -> str:
+    """
+    Blanks the *contents* of double-quoted string literals while preserving length and
+    position, so a literal like ="A1:A10" or ="H05VV-F" cannot be parsed as a cell
+    reference or a range. Real spreadsheets contain such literals; without this, the
+    self-containment check below reports `A6 = IF(B1="A1:A10",1,0)` as a circular
+    reference, which is a false positive (confirmed by running it, then fixed).
+    """
+    # '~' as filler, not a space or NUL: it cannot appear in any cell-ref or range
+    # pattern (so a masked literal can never be re-parsed as one), and unlike NUL it does
+    # not make git treat the source file as binary — a defect this product's sibling
+    # VS Code extension actually hit in Cycle 40.
+    return _STRING_LITERAL_RE.sub(lambda m: '"' + "~" * (len(m.group(0)) - 2) + '"', formula)
+
 
 @dataclass
 class Finding:
@@ -236,11 +262,35 @@ def find_circular_references(wb) -> list[Finding]:
                 if EXTERNAL_REF_RE.search(cell.value):
                     continue  # external refs handled separately
                 node = f"{ws.title}!{cell.coordinate}"
+                masked = _mask_string_literals(cell.value)
                 refs = set()
-                for m in CELL_REF_RE.finditer(cell.value):
+                for m in CELL_REF_RE.finditer(masked):
                     sheet, col, row_num = m.groups()
                     target_sheet = sheet.strip("'") if sheet else ws.title
                     refs.add(f"{target_sheet}!{col}{row_num}")
+                # A cell that sits INSIDE a range it aggregates is a genuine circular
+                # reference, and it is the most common one in real finance models: a
+                # totals cell whose SUM range was dragged one row too far, so
+                # `A6 = SUM(A1:A10)` includes A6 itself. Excel raises its own "Circular
+                # Reference" warning for this. The ref scan above only sees a range's two
+                # *endpoints*, so `A1 = SUM(A1:A5)` was caught (A1 is an endpoint) while
+                # the far more common interior case was silently missed. Verified
+                # empirically before fixing, not inferred from reading the code.
+                for rm in QUALIFIED_RANGE_RE.finditer(masked):
+                    q_sheet, b_sheet, c1, r1, c2, r2 = rm.groups()
+                    range_sheet = q_sheet or b_sheet or ws.title
+                    if range_sheet != ws.title:
+                        continue
+                    lo_r, hi_r = sorted((int(r1), int(r2)))
+                    lo_c, hi_c = sorted(
+                        (
+                            openpyxl.utils.cell.column_index_from_string(c1),
+                            openpyxl.utils.cell.column_index_from_string(c2),
+                        )
+                    )
+                    if lo_r <= cell.row <= hi_r and lo_c <= cell.column <= hi_c:
+                        # self-edge: the DFS below reports this as a 1-cell cycle
+                        refs.add(node)
                 if refs:
                     edges.setdefault(node, set()).update(refs)
 
